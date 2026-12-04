@@ -21,9 +21,18 @@ jobs:
           key: ${{ secrets.SSH_KEY }}
           command_timeout: 20m
           script: |
+            set -e
             cd ~/basket-stats-frontend
-            git pull origin main
+            git fetch origin main
+            git reset --hard origin/main
             cd ~
             docker compose build frontend
             docker compose up -d --force-recreate --no-deps frontend
             docker image prune -f
+            sleep 5
+            STATUS=$(curl -s -o /dev/null -w '%{http_code}' https://147.15.10.181.nip.io)
+            echo "Post-deploy check HTTP Status: $STATUS"
+            if [ "$STATUS" != "200" ]; then
+              echo "Deploy verification failed! Expected 200, got $STATUS"
+              exit 1
+            fi
