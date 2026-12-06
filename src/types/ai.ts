@@ -6,8 +6,10 @@ export interface TeamGame {
     away_team?: string
     home_team_name?: string
     away_team_name?: string
-    home_score?: number
-    away_score?: number
+    home_score?: number | null
+    away_score?: number | null
+    status?: string
+    game_date?: string
     date?: string
 }
 
