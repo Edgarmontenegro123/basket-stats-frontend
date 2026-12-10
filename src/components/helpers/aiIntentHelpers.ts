@@ -1,10 +1,5 @@
 import {normaliseText} from './normaliseText'
-
-export interface MatchSelector {
-    mode: 'single' | 'list'
-    matchOrder: 'oldest' | 'latest'
-    matchNumber?: number
-}
+import type {MatchSelector} from '../../types/ai'
 
 const IGNORED_TEAM_WORDS = new Set([
     'club',

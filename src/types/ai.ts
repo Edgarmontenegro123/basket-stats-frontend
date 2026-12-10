@@ -68,3 +68,9 @@ export interface OpenRouterMessage {
     }>
     tool_call_id?: string
 }
+
+export interface MatchSelector {
+    mode: 'single' | 'list'
+    matchOrder: 'oldest' | 'latest'
+    matchNumber?: number
+}
