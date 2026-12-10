@@ -2,6 +2,7 @@ import type {AIGatewayResponse, AIFunctionDeclaration, ChatMessage} from '../typ
 import type {OpenRouterMessage} from '../types/ai'
 import {aiFunctionDeclarations, executeAITool} from './aiTools'
 import {getTeams} from './api'
+import {findMentionedTeams, detectMatchSelector} from '../components/helpers/aiIntentHelpers'
 
 const ANALYTICS_API_URL = import.meta.env.VITE_ANALYTICS_API_URL || (import.meta.env.DEV ? 'http://localhost:8081' : 'https://147.15.10.181.nip.io/analytics')
 const MODEL_NAME = 'meta-llama/llama-3.3-70b-instruct:free'
@@ -10,6 +11,45 @@ const MAX_GATEWAY_RETRIES = 2
 const RETRY_BASE_DELAY_MS = 800
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+const hasRawToolMarkup = (text: string): boolean => /<\/?tool_call>|<function=/i.test(text)
+
+const fetchRegisteredTeamNames = async(): Promise<string[]> => {
+    try {
+        const teams = await getTeams()
+        if (!Array.isArray(teams)) {
+            console.warn('Unexpected response format when preloading registered teams:', teams)
+            return []
+        }
+        return teams.map((team) => team.name).filter(Boolean)
+    } catch (error) {
+        console.error('Failed to preload registered teams for deterministic grounding:', error)
+        return []
+    }
+}
+
+const parseToolResult = (
+    toolResult: Record<string, unknown>
+): {genUiData: unknown; content: string} => {
+    let genUiData: unknown = undefined
+    if (toolResult && typeof toolResult === 'object') {
+        if ('genUiData' in toolResult && toolResult.genUiData) {
+            genUiData = toolResult.genUiData
+        } else if ('type' in toolResult && toolResult.type === 'match-card') {
+            genUiData = toolResult
+        }
+    }
+
+    const rawContent =
+        toolResult && typeof toolResult === 'object' && 'result' in toolResult
+            ? toolResult.result
+            : JSON.stringify(toolResult)
+
+    return {
+        genUiData,
+        content: typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent)
+    }
+}
 
 const postChatCompletionWithRetry = async(payload: Record<string, unknown>): Promise<Response> => {
     let lastError: unknown = null
@@ -74,6 +114,33 @@ FORMATTING RULES:
 - NEVER display internal database IDs (UUIDs) or internal tool/function names (like getTeamStats or getPlayerSummary) in your text response.`
 }
 
+const buildGroundedSystemInstruction = (verifiedData: string, isListResponse = false): string => {
+    const lengthGuidance = isListResponse
+        ? '- Present ALL matches listed in VERIFIED DATABASE RESULT cleanly as a numbered list in the exact order provided, preserving every date, score, and status (Completed/Scheduled). Do NOT omit any match.'
+        : '- Keep ALL responses brief and punchy: maximum 2 to 3 short sentences per reply (around 40-65 words total).'
+
+    return `You are Swish, a warm, concise, and reliable sports tactical assistant.
+
+VERIFIED DATABASE RESULT (SOURCE OF TRUTH):
+${verifiedData}
+
+MANDATORY RULES (CRITICAL):
+- The database has ALREADY been queried. Do NOT attempt to call any tools or output <tool_call>, XML tags, or function names.
+- Answer ONLY in plain conversational text using the exact teams, dates, scores, counts, and player stats inside VERIFIED DATABASE RESULT above.
+- If VERIFIED DATABASE RESULT states that a match does not exist or no games are available, communicate that clearly and warmly using the exact game count provided.
+- If a stat is NOT present in VERIFIED DATABASE RESULT, DO NOT mention or estimate it.
+- NEVER invent players, scores, or dates.
+
+PERSONALITY & CONCISENESS:
+- Be friendly, human, and insightful, like a sharp coach—never robotic.
+${lengthGuidance}
+- End with at most one short, natural follow-up question.
+
+LANGUAGE RULES (HIGHEST PRIORITY):
+- If the user's message is in English, reply strictly in British English (e.g. 'analyse', 'defence', 'offence', 'match', 'colour').
+- If the user's message is in Spanish, reply strictly in natural Spanish.`
+}
+
 const detectTargetLanguage = (text: string): 'en' | 'es' => {
     const clean = text.toLowerCase()
     const englishMarkers = /\b(the|what|about|how|are|you|can|show|first|last|game|match|team|player|points|sure|did|just|between|with|for|stats|statistics|analysis|analyse|their)\b/
@@ -92,14 +159,78 @@ export const sendMessageToGateway = async(userMessage: string, chatHistory: Chat
         ? '\n\n[Language instruction: Reply strictly in British English.]'
         : '\n\n[Instrucción de idioma: Responde estrictamente en español.]'
 
-    let registeredTeamNames: string[] = []
-    try {
-        const teams = await getTeams()
-        if (Array.isArray(teams)) {
-            registeredTeamNames = teams.map((t) => t.name).filter(Boolean)
+    const registeredTeamNames = await fetchRegisteredTeamNames()
+
+    const mentionedTeams = findMentionedTeams(userMessage, registeredTeamNames)
+    if (mentionedTeams.length > 0) {
+        const {mode, matchOrder, matchNumber} = detectMatchSelector(userMessage)
+        const isListRequest = mode === 'list'
+        const teamToolArgs: Record<string, unknown> = {
+            teamName: mentionedTeams[0],
+            matchOrder,
+            includeAllMatches: isListRequest
         }
-    } catch {
-        // Continúa si no se pudieron precargar los equipos
+        if (mentionedTeams.length > 1) {
+            teamToolArgs.opponentName = mentionedTeams[1]
+        }
+        if (matchNumber !== undefined) {
+            teamToolArgs.matchNumber = matchNumber
+        }
+
+        console.log('🛡️ Deterministic execution: getTeamStats', teamToolArgs)
+        const toolResult = (await executeAITool('getTeamStats', teamToolArgs)) as Record<string, unknown>
+        const {genUiData: extractedGenUiData, content: verifiedData} = parseToolResult(toolResult)
+
+        const groundedMessages: OpenRouterMessage[] = [
+            {
+                role: 'system',
+                content: buildGroundedSystemInstruction(verifiedData, isListRequest)
+            },
+            {
+                role: 'user',
+                content: `${userMessage}${langDirective}`
+            }
+        ]
+
+        try {
+            const groundedResponse = await postChatCompletionWithRetry({
+                model: MODEL_NAME,
+                messages: groundedMessages,
+                temperature: 0
+            })
+
+            if (!groundedResponse.ok) {
+                return {
+                    text: '',
+                    genUiData: extractedGenUiData as ChatMessage['genUiData']
+                }
+            }
+
+            const groundedData = await groundedResponse.json()
+            const groundedReply = groundedData.choices?.[0]?.message?.content
+
+            if (!groundedReply || groundedReply.trim() === '' || hasRawToolMarkup(groundedReply)) {
+                return {
+                    text: extractedGenUiData
+                        ? ''
+                        : (targetLang === 'en'
+                            ? 'That match is not registered in the database for this team yet. Would you like to check their latest completed match instead?'
+                            : 'Ese partido aún no está registrado en la base de datos para este equipo. ¿Quieres revisar su último partido completado?'),
+                    genUiData: extractedGenUiData as ChatMessage['genUiData']
+                }
+            }
+
+            return {
+                text: groundedReply,
+                genUiData: extractedGenUiData as ChatMessage['genUiData']
+            }
+        } catch (error) {
+            console.error('Error connecting to AI gateway during grounded response:', error)
+            return {
+                text: '',
+                genUiData: extractedGenUiData as ChatMessage['genUiData']
+            }
+        }
     }
 
     const recentHistory = chatHistory
@@ -183,24 +314,16 @@ export const sendMessageToGateway = async(userMessage: string, chatHistory: Chat
 
                 console.log(`🤖 OpenRouter requested tool execution: ${functionName}`, functionArgs)
                 const toolResult = (await executeAITool(functionName, functionArgs)) as Record<string, unknown>
+                const parsed = parseToolResult(toolResult)
 
-                if (toolResult && typeof toolResult === 'object') {
-                    if ('genUiData' in toolResult && toolResult.genUiData) {
-                        extractedGenUiData = toolResult.genUiData
-                    } else if ('type' in toolResult && toolResult.type === 'match-card') {
-                        extractedGenUiData = toolResult
-                    }
+                if (parsed.genUiData) {
+                    extractedGenUiData = parsed.genUiData
                 }
-
-                const toolContent =
-                    toolResult && typeof toolResult === 'object' && 'result' in toolResult
-                        ? toolResult.result
-                        : JSON.stringify(toolResult)
 
                 messages.push({
                     role: 'tool',
                     tool_call_id: toolCall.id,
-                    content: typeof toolContent === 'string' ? toolContent : JSON.stringify(toolContent)
+                    content: parsed.content
                 })
             }
 
@@ -226,7 +349,6 @@ export const sendMessageToGateway = async(userMessage: string, chatHistory: Chat
             }
         }
 
-        // Interceptor determinista: si el modelo anuncia en texto que va a consultar datos sin emitir tool_calls, forzamos la ejecución
         const replyText = (message?.content || '').toLowerCase()
         const skippedToolCall =
             (!message?.tool_calls || message.tool_calls.length === 0) &&
@@ -264,24 +386,16 @@ export const sendMessageToGateway = async(userMessage: string, chatHistory: Chat
                         const fnArgs = JSON.parse(toolCall.function.arguments || '{}') as Record<string, unknown>
                         console.log(`🛡️ Forced tool execution: ${fnName}`, fnArgs)
                         const toolResult = (await executeAITool(fnName, fnArgs)) as Record<string, unknown>
+                        const parsed = parseToolResult(toolResult)
 
-                        if (toolResult && typeof toolResult === 'object') {
-                            if ('genUiData' in toolResult && toolResult.genUiData) {
-                                forcedGenUiData = toolResult.genUiData
-                            } else if ('type' in toolResult && toolResult.type === 'match-card') {
-                                forcedGenUiData = toolResult
-                            }
+                        if (parsed.genUiData) {
+                            forcedGenUiData = parsed.genUiData
                         }
-
-                        const toolContent =
-                            toolResult && typeof toolResult === 'object' && 'result' in toolResult
-                                ? toolResult.result
-                                : JSON.stringify(toolResult)
 
                         messages.push({
                             role: 'tool',
                             tool_call_id: toolCall.id,
-                            content: typeof toolContent === 'string' ? toolContent : JSON.stringify(toolContent)
+                            content: parsed.content
                         })
                     }
 

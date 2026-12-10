@@ -33,6 +33,20 @@ const findTeamBadgeUrl = (teamName: string, teamsList: Team[], teamId?: string):
     return byName?.logo_url || ''
 }
 
+const formatTeamGameLine = (game: TeamGame, index: number): string => {
+    const homeName = game.home_team_name || game.home_team || 'Local'
+    const awayName = game.away_team_name || game.away_team || 'Visitante'
+    const formattedDate = formatGameDate(game) || 'Date N/A'
+
+    if (isCompletedGame(game)) {
+        const homeScore = game.home_score ?? 0
+        const awayScore = game.away_score ?? 0
+        return `${index + 1}. [${formattedDate}] ${homeName} ${homeScore} - ${awayScore} ${awayName} (Completed)`
+    }
+
+    return `${index + 1}. [${formattedDate}] ${homeName} vs ${awayName} (Scheduled)`
+}
+
 const enrichPlayerVisuals = (
     resolvedName: string,
     resolvedTeamName: string,
@@ -229,7 +243,7 @@ export const aiFunctionDeclarations = [
     },
     {
         name: 'getTeamStats',
-        description: 'Retrieves team info, recent or first games, or a specific head-to-head match between two teams (e.g. Almendra vs Pegasos). ALWAYS set matchOrder to "oldest" if the user asks for the first match ("primer partido", "first one", "first game"), or "latest" for the most recent match ("último partido", "last game").',
+        description: 'Retrieves team info, recent, first, numbered, or all completed and scheduled games, or a specific head-to-head match between two teams (e.g. Almendra vs Pegasos). ALWAYS set matchOrder to "oldest" if the user asks for the first match ("primer partido", "first one", "first game"), or "latest" for the most recent match ("último partido", "last game"). Use matchNumber for specific ordinal matches (e.g. 3 for third, 5 for fifth, -2 for second to last), or includeAllMatches: true when listing all played and scheduled matches.',
         parameters: {
             type: 'object',
             properties: {
@@ -243,7 +257,15 @@ export const aiFunctionDeclarations = [
                 },
                 matchOrder: {
                     type: 'string',
-                    description: 'Set to "oldest" when asking for the first game ("primer partido", "first"), or "latest" (default) for the most recent game.'
+                    description: 'Set to "oldest" when asking for the first game ("primer partido", "first") or oldest-to-newest list, or "latest" (default) for the most recent game.'
+                },
+                matchNumber: {
+                    type: 'number',
+                    description: 'Optional 1-based chronological match number (e.g. 1 for first, 3 for third, 5 for fifth), or -2 for second to last.'
+                },
+                includeAllMatches: {
+                    type: 'boolean',
+                    description: 'Set to true when the user asks to list or organise all played and scheduled matches for the team.'
                 }
             },
             required: ['teamName']
@@ -384,16 +406,15 @@ export const executeAITool = async(functionName: string, args?: Record<string, u
             case 'getTeamStats': {
                 const rawSearch = typeof args?.teamName === 'string' ? args.teamName : ''
                 const rawOpponent = typeof args?.opponentName === 'string' ? args.opponentName : ''
+                const includeAllMatches = args?.includeAllMatches === true
                 const searchName = normaliseText(rawSearch)
                 const opponentSearch = normaliseText(rawOpponent)
-                const [rawGames, rawTeams, rawScorers] = await Promise.all([
+                const [rawGames, rawTeams] = await Promise.all([
                     getGames(),
-                    getTeams(),
-                    getTopScorers(20)
+                    getTeams()
                 ])
                 const games = rawGames as unknown as TeamGame[]
                 const teams = rawTeams as unknown as Team[]
-                const scorers = rawScorers as unknown as TopScorer[]
                 const matchingTeam = teams.find((t) => {
                     const normName = normaliseText(t.name)
                     const normShort = normaliseText(t.short_name || '')
@@ -426,59 +447,125 @@ export const executeAITool = async(functionName: string, args?: Record<string, u
                 const nextScheduledDate = nextScheduled ? formatGameDate(nextScheduled) : ''
 
                 const matchOrder = typeof args?.matchOrder === 'string' ? normaliseText(args.matchOrder) : 'latest'
+                const rawMatchNumber = typeof args?.matchNumber === 'number' ? Math.trunc(args.matchNumber) : undefined
                 const isOldest = matchOrder.includes('oldest') || matchOrder.includes('primer') || matchOrder.includes('first')
-                const candidateCompleted = isOldest ? completedOrdered : [...completedOrdered].reverse()
-                const resolvedMatch = await findFirstGameWithStats(candidateCompleted)
 
-                if (!resolvedMatch) {
+                if (includeAllMatches) {
+                    const orderedAllGames = isOldest ? sortedTeamGames : [...sortedTeamGames].reverse()
                     const matchupLabel = opponentSearch ? `${matchingTeam.name} vs ${rawOpponent}` : matchingTeam.name
-                    const upcomingNote = nextScheduled
-                        ? ` Upcoming scheduled game${nextScheduledDate ? ` on ${nextScheduledDate}` : ''}.`
-                        : ''
+
+                    if (orderedAllGames.length === 0) {
+                        return {
+                            result: `No completed or scheduled games found in the database for ${matchupLabel}.`,
+                            team: {
+                                name: matchingTeam.name,
+                                shortName: matchingTeam.short_name
+                            },
+                            gamesCount: 0,
+                            scheduledCount: 0,
+                            genUiData: null
+                        }
+                    }
+
+                    const lines = orderedAllGames.map((game, index) => formatTeamGameLine(game, index)).join('\n')
+                    const orderLabel = isOldest ? 'oldest to newest' : 'newest to oldest'
 
                     return {
-                        result: `No completed games with loaded statistics found yet for ${matchupLabel}.${upcomingNote}`,
+                        result: `All registered matches for ${matchupLabel} (${completedOrdered.length} completed, ${scheduledOrdered.length} scheduled, ordered ${orderLabel}):\n${lines}`,
                         team: {
                             name: matchingTeam.name,
                             shortName: matchingTeam.short_name
                         },
                         gamesCount: completedOrdered.length,
-                        upcomingScheduledGame: nextScheduled || null,
+                        scheduledCount: scheduledOrdered.length,
                         genUiData: null
                     }
                 }
 
-                const {game: selectedGame, players: validPlayers} = resolvedMatch
+                let selectedGame: TeamGame | null = null
+                let validPlayers: GamePlayerStat[] = []
+                let matchLabel = isOldest ? 'First' : 'Latest'
+
+                if (rawMatchNumber !== undefined && rawMatchNumber !== 0) {
+                    const targetIndex = rawMatchNumber > 0
+                        ? rawMatchNumber - 1
+                        : completedOrdered.length + rawMatchNumber
+
+                    if (targetIndex < 0 || targetIndex >= completedOrdered.length) {
+                        const matchupLabel = opponentSearch ? `${matchingTeam.name} vs ${rawOpponent}` : matchingTeam.name
+                        return {
+                            result: `${matchupLabel} only has ${completedOrdered.length} completed game(s) registered, so the requested match does not exist.`,
+                            team: {
+                                name: matchingTeam.name,
+                                shortName: matchingTeam.short_name
+                            },
+                            gamesCount: completedOrdered.length,
+                            genUiData: null
+                        }
+                    }
+
+                    selectedGame = completedOrdered[targetIndex]
+                    matchLabel = rawMatchNumber === -2 ? 'Second-to-last' : `Match #${targetIndex + 1}`
+
+                    try {
+                        const stats = (await getPlayerStatsByGameId(selectedGame.id)) as GamePlayerStat[]
+                        validPlayers = Array.isArray(stats) ? stats : []
+                    } catch (statsError) {
+                        console.warn(`Could not load player stats for game ${selectedGame.id}:`, statsError)
+                        validPlayers = []
+                    }
+                } else {
+                    const candidateCompleted = isOldest ? completedOrdered : [...completedOrdered].reverse()
+                    const resolvedMatch = await findFirstGameWithStats(candidateCompleted)
+
+                    if (!resolvedMatch) {
+                        const matchupLabel = opponentSearch ? `${matchingTeam.name} vs ${rawOpponent}` : matchingTeam.name
+                        const upcomingNote = nextScheduled
+                            ? ` Upcoming scheduled game${nextScheduledDate ? ` on ${nextScheduledDate}` : ''}.`
+                            : ''
+
+                        return {
+                            result: `No completed games with loaded statistics found yet for ${matchupLabel}.${upcomingNote}`,
+                            team: {
+                                name: matchingTeam.name,
+                                shortName: matchingTeam.short_name
+                            },
+                            gamesCount: completedOrdered.length,
+                            upcomingScheduledGame: nextScheduled || null,
+                            genUiData: null
+                        }
+                    }
+
+                    selectedGame = resolvedMatch.game
+                    validPlayers = resolvedMatch.players
+                }
+
                 const homeName = selectedGame.home_team_name || selectedGame.home_team || 'Local'
                 const awayName = selectedGame.away_team_name || selectedGame.away_team || 'Visitante'
                 const homeScore = selectedGame.home_score ?? 0
                 const awayScore = selectedGame.away_score ?? 0
                 const formattedDate = formatGameDate(selectedGame)
-                let formattedTopPlayers: Array<{name: string; points: number}> = []
-                try {
-                    const filteredGamePlayers = opponentSearch
-                        ? validPlayers
-                        : validPlayers.filter((p) => {
-                            const pTeam = normaliseText(p.team_name || p.team || '')
-                            return pTeam.includes(searchName) || searchName.includes(pTeam)
-                        })
-                    const pool = filteredGamePlayers.length > 0 ? filteredGamePlayers : validPlayers
-                    formattedTopPlayers = [...pool]
-                        .sort((a, b) => Number(b.points ?? b.pts ?? 0) - Number(a.points ?? a.pts ?? 0))
-                        .slice(0, 5)
-                        .map((p) => ({
-                            name: p.player_name || p.name || 'Jugador',
-                            points: Number(p.points ?? p.pts ?? 0)
-                        }))
-                } catch (statsError) {
-                    console.warn(`Could not load player stats for game ${selectedGame.id}, falling back to top scorers:`, statsError)
-                    formattedTopPlayers = (scorers || []).slice(0, 5).map((s) => ({
-                        name: s.player_name || s.name || 'Jugador',
-                        points: s.average_points ?? s.total_points ?? s.points ?? 0
+
+                const filteredGamePlayers = opponentSearch
+                    ? validPlayers
+                    : validPlayers.filter((p) => {
+                        const pTeam = normaliseText(p.team_name || p.team || '')
+                        return pTeam.includes(searchName) || searchName.includes(pTeam)
+                    })
+                const pool = filteredGamePlayers.length > 0 ? filteredGamePlayers : validPlayers
+                const formattedTopPlayers = [...pool]
+                    .sort((a, b) => Number(b.points ?? b.pts ?? 0) - Number(a.points ?? a.pts ?? 0))
+                    .slice(0, 5)
+                    .map((p) => ({
+                        name: p.player_name || p.name || 'Jugador',
+                        points: Number(p.points ?? p.pts ?? 0)
                     }))
-                }
-                const topScorersStr = formattedTopPlayers.map((p) => `${p.name} (${p.points} pts)`).join(', ')
-                const matchSummaryText = `${isOldest ? 'First' : 'Latest'} completed match for ${matchingTeam.name}: ${homeName} ${homeScore} vs ${awayName} ${awayScore} (Date: ${formattedDate || 'N/A'}). Top performers: ${topScorersStr}.`
+
+                const topScorersStr = formattedTopPlayers.length > 0
+                    ? formattedTopPlayers.map((p) => `${p.name} (${p.points} pts)`).join(', ')
+                    : 'No individual player statistics recorded for this match'
+
+                const matchSummaryText = `${matchLabel} completed match for ${matchingTeam.name}: ${homeName} ${homeScore} vs ${awayName} ${awayScore} (Date: ${formattedDate || 'N/A'}). Top performers: ${topScorersStr}.`
                 const matchCardData = {
                     type: 'match-card' as const,
                     data: {
